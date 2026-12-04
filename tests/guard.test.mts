@@ -466,3 +466,240 @@ test("supports arch-guard-allow directives for auditable opt-outs", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("enforces nested directory scopes across monorepo config, tests, shared UI, and deep API routes", () => {
+  const dir = initGitRepo({
+    ".arch-guard.json": JSON.stringify({
+      businessDirs: ["apps"],
+      sharedUiDirs: ["apps/admin/src/ui", "packages/ui"],
+      coreDirs: ["packages/core", "apps/admin/src/lib"],
+    }),
+    "README.md": "baseline\n",
+  });
+  try {
+    switchFeatureBranch(dir);
+    writeRepoFile(
+      dir,
+      "apps/admin/src/ui/Button.tsx",
+      `export function Button({ text }: { text: string }) {
+  return <button style={{ padding: 6 }}>{text}</button>;
+}
+`,
+    );
+    writeRepoFile(
+      dir,
+      "apps/admin/src/__tests__/CheckoutForm.test.tsx",
+      `export function MockForm() {
+  return <button>Mock</button>;
+}
+`,
+    );
+    writeRepoFile(
+      dir,
+      "apps/admin/src/config/runtime.ts",
+      `export const SECRET = process.env.BILLING_SECRET ?? "";
+`,
+    );
+    writeRepoFile(
+      dir,
+      "apps/admin/src/app/api/v2/mandate/route.ts",
+      `export async function POST() {
+  return Response.json({ ok: true });
+}
+`,
+    );
+    writeRepoFile(
+      dir,
+      "apps/admin/src/features/checkout/nested/Form.tsx",
+      `export function Form() {
+  const secret = process.env.LEAKED_KEY;
+  return <input type="text" value={secret ?? ""} />;
+}
+`,
+    );
+
+    const report = checkArchitecture({ cwd: dir, base: "main" });
+    assert.equal(report.ok, false);
+    assert.equal(report.violationCount, 3);
+    assert.deepEqual(
+      report.violations.map((v) => [v.file, v.rule, v.line]).sort(),
+      [
+        ["apps/admin/src/app/api/v2/mandate/route.ts", "no-raw-response-json", 2],
+        ["apps/admin/src/features/checkout/nested/Form.tsx", "no-native-form-controls", 3],
+        ["apps/admin/src/features/checkout/nested/Form.tsx", "no-scattered-process-env", 2],
+      ].sort(),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ratchet boundary: blocks crossing 300-line threshold, permits flat edits, and tracks multi-hunk line numbers", () => {
+  const makeLines = (n: number) =>
+    Array.from({ length: n }, (_, i) => `export const line_${i} = ${i};`).join("\n") + "\n";
+
+  // 1. Crossing threshold from 295 -> 305 must fail file-line-ratchet
+  const dirCross = initGitRepo({ "src/crossing.ts": makeLines(295) });
+  try {
+    switchFeatureBranch(dirCross);
+    writeRepoFile(dirCross, "src/crossing.ts", makeLines(305));
+    const report = checkArchitecture({ cwd: dirCross, base: "main" });
+    assert.equal(report.ok, false);
+    assert.equal(report.violations[0]?.rule, "file-line-ratchet");
+    assert.match(report.violations[0]?.snippet ?? "", /295 to 305/);
+  } finally {
+    rmSync(dirCross, { recursive: true, force: true });
+  }
+
+  // 2. Oversized file (310 lines) modified in-place with zero net line growth must pass ratchet
+  const dirFlat = initGitRepo({ "src/flat.ts": makeLines(310) });
+  try {
+    switchFeatureBranch(dirFlat);
+    const lines = makeLines(310).split("\n");
+    lines[10] = "export const line_10 = 999;";
+    writeRepoFile(dirFlat, "src/flat.ts", lines.join("\n"));
+    const report = checkArchitecture({ cwd: dirFlat, base: "main" });
+    assert.equal(report.ok, true);
+    assert.equal(report.violationCount, 0);
+    assert.equal(report.ratchetImprovements.length, 0);
+  } finally {
+    rmSync(dirFlat, { recursive: true, force: true });
+  }
+
+  // 3. Multi-hunk diff: top hunk deletes lines, bottom hunk adds violation -> line number matches new file
+  const dirHunk = initGitRepo({
+    "apps/web/Panel.tsx": [
+      "export function Panel() {",
+      "  const unusedA = 1;",
+      "  const unusedB = 2;",
+      "  const unusedC = 3;",
+      "  const keep = 4;",
+      "  return <div>{keep}</div>;",
+      "}",
+      "",
+    ].join("\n"),
+  });
+  try {
+    switchFeatureBranch(dirHunk);
+    writeRepoFile(
+      dirHunk,
+      "apps/web/Panel.tsx",
+      [
+        "export function Panel() {",
+        "  const keep = 4;",
+        "  return <div style={{ color: 'red' }}>{keep}</div>;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const report = checkArchitecture({ cwd: dirHunk, base: "main" });
+    assert.equal(report.ok, false);
+    assert.equal(report.violationCount, 1);
+    assert.equal(report.violations[0]?.rule, "no-inline-style");
+    assert.equal(report.violations[0]?.line, 3);
+  } finally {
+    rmSync(dirHunk, { recursive: true, force: true });
+  }
+});
+
+test("scanCodeNoise resolves barrel index imports and hashes comment-stripped clones", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "arch-noise-barrel-"));
+  try {
+    writeRepoFile(
+      dir,
+      "src/index.ts",
+      `import { computeNet } from "./billing";
+console.log(computeNet(100));
+`,
+    );
+    writeRepoFile(
+      dir,
+      "src/billing/index.ts",
+      `import { applyTax } from "./tax.mts";
+export function computeNet(cents: number) {
+  return applyTax(cents);
+}
+`,
+    );
+    writeRepoFile(
+      dir,
+      "src/billing/tax.mts",
+      `export function applyTax(cents: number) {
+  const base = Math.max(0, cents);
+  const fee = Math.trunc(base * 5 / 100);
+  const subtotal = base + fee;
+  return subtotal;
+}
+`,
+    );
+    writeRepoFile(
+      dir,
+      "src/billing/shadow.ts",
+      `export function computeShadow(cents: number) {
+  // Different comment and spacing, identical normalized body
+  const base = Math.max(0, cents);
+  const fee = Math.trunc(base * 5 / 100);
+  const subtotal = base + fee;
+
+  return subtotal;
+}
+`,
+    );
+
+    const noise = scanCodeNoise({ cwd: dir });
+    assert.equal(noise.ok, false);
+    // billing/index.ts and billing/tax.mts are transitively imported -> only shadow.ts is orphan
+    assert.deepEqual(
+      noise.orphanModules.map((o) => o.file),
+      ["src/billing/shadow.ts"],
+    );
+    assert.equal(noise.cloneGroups.length, 1);
+    assert.equal(noise.cloneGroups[0]?.occurrences.length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("handles multiline JSX attributes under ast-grep and ignores deleted/declaration files", (t) => {
+  if (!resolveAstGrepBinary()) {
+    t.skip("ast-grep CLI not installed in PATH");
+    return;
+  }
+  const dir = initGitRepo({
+    "apps/web/OldView.tsx": `export function OldView() { return <button>Old</button>; }\n`,
+  });
+  try {
+    switchFeatureBranch(dir);
+    // Delete OldView.tsx and add a .d.ts + multiline JSX violation
+    rmSync(path.join(dir, "apps/web/OldView.tsx"));
+    writeRepoFile(
+      dir,
+      "apps/web/types.d.ts",
+      `declare module "*.css";\n`,
+    );
+    writeRepoFile(
+      dir,
+      "apps/web/MultilineCard.tsx",
+      `export function MultilineCard() {
+  return (
+    <div
+      className="card"
+      style={{ gap: 8 }}
+    />
+  );
+}
+`,
+    );
+
+    const report = checkArchitecture({ cwd: dir, base: "main", requireAstGrep: true });
+    assert.equal(report.ok, false);
+    assert.equal(report.violationCount, 1);
+    assert.equal(report.violations[0]?.file, "apps/web/MultilineCard.tsx");
+    assert.equal(report.violations[0]?.rule, "no-inline-style");
+    assert.equal(report.violations[0]?.line, 5);
+    assert.ok(!report.filesChecked.includes("apps/web/types.d.ts"));
+    assert.ok(!report.filesChecked.includes("apps/web/OldView.tsx"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

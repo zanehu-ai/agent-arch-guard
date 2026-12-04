@@ -99,7 +99,7 @@ node src/cli.mts check --base main --require-ast-grep --cwd /path/to/your-repo
 # Audit duplicate helper functions, structural clones, monoliths, and orphan files
 node src/cli.mts noise --cwd /path/to/your-repo
 
-# Run this repo's 14+ automated tests locally
+# Run this repo's 18 automated tests locally
 node --test tests/*.test.mts
 ```
 
@@ -147,7 +147,7 @@ Auditable per-line escape hatches exist when justified (for example `// arch-gua
 - **存量债务冻结，增量严格零容忍**：`--base main` 模式下只校验相对基线分支的新增/修改代码行；超过 300 行的存量老文件禁止净增行数，若成功重构减行还会记录正向激励。
 - **并发安全**：全部 Git 调用强制 `--no-optional-locks`，多 Agent 并发检查不抢 `.git/index.lock`。
 - **代码消噪审计（`noise`）**：自动识别 A 类跨文件重复 helper 声明、B 类去掉注释空白后的函数体克隆指纹（SHA-256）、C 类超 300 行单体巨石文件与零引用的孤儿模块。
-- **9 条可配置规则 + 完整单测**：仓库内置正反例 `examples/fixture-app` 与 14 项 `node --test` 自动化测试。
+- **9 条可配置规则 + 完整单测**：仓库内置正反例 `examples/fixture-app` 与 18 项 `node --test` 自动化测试。
 
 深度工程实践文章： [1 Person + N Agents 生产研发工程纪律：隔离工位、写审分离与 5 层 AST 门禁](https://zanehu.ai/zh/posts/multi-agent-engineering-sop)
 
